@@ -373,20 +373,40 @@ function paintSound() {
 }
 
 /* ============ لوحة الشرف (مشتركة إن أمكن، وإلا محلية) ============ */
+const FB_CONFIG = {
+  apiKey: "AIzaSyA0sooH-f6YXZRMnO7oYO6Mvm--CXPMSR4",
+  authDomain: "games-d08d9.firebaseapp.com",
+  projectId: "games-d08d9",
+  storageBucket: "games-d08d9.firebasestorage.app",
+  messagingSenderId: "897807877655",
+  appId: "1:897807877655:web:a0c74d72c7d676a667fe52"
+};
 const Board = {
-  db: null, shared: false, canWrite: null, sPlayers: [], sLast: null,
+  db: null, fb: null, kind: "local", shared: false, canWrite: null, sPlayers: [], sLast: null,
   local() { return LS.get("kmz.board", { players: {}, last: null }); },
+  async initClaude() {
+    if (!(window.claude && claude.use)) return false;
+    const db = await Promise.race([claude.use("db"), new Promise(r => setTimeout(() => r(null), 6000))]);
+    if (!db) return false;
+    this.db = db; this.kind = "claude";
+    db.collection("players").onSnapshot(snap => { this.sPlayers = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); Board.paint(); }, () => { });
+    db.doc("meta/last").onSnapshot(s => { this.sLast = s.exists ? s.data() : null; Board.paint(); }, () => { });
+    return true;
+  },
+  async initFirebase() {
+    const V = "10.12.2", base = "https://www.gstatic.com/firebasejs/" + V + "/";
+    const load = Promise.all([import(base + "firebase-app.js"), import(base + "firebase-firestore.js")]);
+    const [A, F] = await Promise.race([load, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 9000))]);
+    const app = A.initializeApp(FB_CONFIG), fs = F.getFirestore(app);
+    this.fb = { fs, F }; this.kind = "firebase";
+    F.onSnapshot(F.collection(fs, "players"), snap => { this.sPlayers = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); Board.paint(); },
+      () => { Board.shared = false; Board.paint(); });
+    F.onSnapshot(F.doc(fs, "meta", "last"), s => { this.sLast = s.exists() ? s.data() : null; Board.paint(); }, () => { });
+    return true;
+  },
   async init() {
-    try {
-      if (!(window.claude && claude.use)) throw 0;
-      const db = await Promise.race([claude.use("db"), new Promise(r => setTimeout(() => r(null), 10000))]);
-      if (!db) throw 0;
-      this.db = db; this.shared = true;
-      db.collection("players").onSnapshot(snap => {
-        this.sPlayers = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); Board.paint();
-      }, () => { });
-      db.doc("meta/last").onSnapshot(s => { this.sLast = s.exists ? s.data() : null; Board.paint(); }, () => { });
-    } catch (e) { this.shared = false; }
+    try { this.shared = await this.initClaude(); } catch (e) { this.shared = false; }
+    if (!this.shared) { try { this.shared = await this.initFirebase(); } catch (e) { this.shared = false; } }
     this.paint();
   },
   list() {
@@ -409,16 +429,20 @@ const Board = {
   },
   async save(rec) {
     const lb = this.local(); lb.players[rec.id] = rec; lb.last = rec; LS.set("kmz.board", lb);
-    if (this.shared && this.db) {
-      try { await this.db.doc("players/" + rec.id).set(rec); await this.db.doc("meta/last").set(rec); this.canWrite = true; }
-      catch (e) { this.canWrite = false; }
+    if (this.shared) {
+      try {
+        if (this.kind === "claude") { await this.db.doc("players/" + rec.id).set(rec); await this.db.doc("meta/last").set(rec); }
+        else { const { fs, F } = this.fb; await F.setDoc(F.doc(fs, "players", rec.id), rec); await F.setDoc(F.doc(fs, "meta", "last"), rec); }
+        this.canWrite = true;
+      } catch (e) { this.canWrite = false; }
     }
     this.paint();
   },
   paint() { try { renderBoard(); } catch (e) { } }
 };
-function mkRecord(name, levelScores) {
-  return { id: slug(name), name: name.slice(0, 18), total: sum(levelScores), done: levelScores.filter(x => x > 0).length, levelScores: levelScores.slice(), updatedAt: Date.now() };
+function mkRecord(name, levelScores, levelCorrect) {
+  const lc = (levelCorrect || []).slice();
+  return { id: slug(name), name: name.slice(0, 18), total: sum(levelScores), done: levelScores.filter(x => x > 0).length, levelScores: levelScores.slice(), correct: sum(lc), updatedAt: Date.now() };
 }
 
 /* ============ محرك المتاهة ============ */
@@ -685,7 +709,7 @@ function renderBoard() {
     h("div", { class: "big mono", text: String(r.total || 0) }),
     h("div", {},
       h("div", { style: "font-weight:700", text: t.kind === "last" ? `آخر من دخل اللعبة: ${r.name}` : `صاحب أعلى نتيجة: ${r.name}` }),
-      h("div", { class: "muted", style: "font-size:13px", text: `أنهى ${r.done || 0} من 12 مرحلة · ${ago(r.updatedAt || Date.now())}. جرّب تسبقه، أم ستتأخر عنه؟` })));
+      h("div", { class: "muted", style: "font-size:13px", text: `أنهى ${r.done || 0} من 12 مرحلة${r.correct ? " · " + r.correct + " إجابة صحيحة" : ""} · ${ago(r.updatedAt || Date.now())}. جرّب تسبقه، أم ستتأخر عنه؟` })));
 }
 function startGame() {
   const n = S.mode === "solo" ? 1 : 3, names = [];
@@ -926,13 +950,14 @@ function finishLevel(win) {
   const stars = starsFor(win), prevBest = pl.levelScores[G.level] || 0;
   const r = { win, total, stars, secs, hearts: G.hearts, acc: G.answered ? Math.round(100 * G.correct / G.answered) : 0, gems: G.parts.gems, qpts: G.parts.q, bonusDone, bonusHearts, prevBest, name: pl.name, pi: G.pi };
   if (win) { sfx.win(); } else sfx.lose();
-  if (win && total > prevBest) pl.levelScores[G.level] = total;
+  if (!pl.levelCorrect) pl.levelCorrect = Array(NLEVELS).fill(0);
+  if (win && total > prevBest) { pl.levelScores[G.level] = total; pl.levelCorrect[G.level] = G.correct; }
   if (win) pl.stars[G.level] = Math.max(pl.stars[G.level] || 0, stars);
   r.newBest = win && total > prevBest;
   if (G.prof.mode === "solo") {
     if (win) { if (G.level === G.prof.unlocked && G.level < NLEVELS - 1) G.prof.unlocked++; if (!G.prof.done.includes(G.level)) G.prof.done.push(G.level); }
     saveProf();
-    Board.save(mkRecord(pl.name, pl.levelScores));
+    Board.save(mkRecord(pl.name, pl.levelScores, pl.levelCorrect));
     showResultSolo(r);
   } else {
     G.round.res.push(r); saveProf();
